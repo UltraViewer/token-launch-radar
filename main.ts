@@ -1,6 +1,7 @@
-// Token Radar v2 entry program (Node 22, standard library only).
+// Token Radar v3 entry program (Node 22, standard library only).
 //
-// Reads the sealed snapshot, fits the value + odds models in lib/model.ts,
+// Reads the sealed snapshot, fits the value ensemble + odds model in
+// lib/model.ts,
 // writes the ranked board to /output/board.json, the dashboard data to
 // /output/data.js, copies dashboard/ and screenshots/ into /output, and
 // writes /output/dossier.json with the vendored make.fun library.
@@ -75,9 +76,9 @@ writeFileSync(
 );
 
 process.stdout.write(
-  `token-radar v2: ${radar.lanes.total} protocols = ${radar.lanes.ranked} ranked + ${radar.lanes.token} token + ${radar.lanes.setAside} set aside; ` +
+  `token-radar v3: ${radar.lanes.total} protocols = ${radar.lanes.ranked} ranked + ${radar.lanes.token} token + ${radar.lanes.setAside} set aside; ` +
     `watchlist ${radar.lanes.watchlistCovered}/${radar.lanes.watchlist}\n` +
-    `value: ${radar.value.peers} peers, slope ${radar.value.slope}, CV miss x${radar.value.cvMiss} (baseline x${radar.value.cvBaselineMiss}), ` +
+    `value: ${radar.value.peers} peers, ensemble slope ${radar.value.slope}, CV miss x${radar.value.cvMiss} (baseline x${radar.value.cvBaselineMiss}), ` +
     `walk-forward x${radar.value.wfMiss} (baseline x${radar.value.wfBaselineMiss}, n=${radar.value.wfN})\n` +
     `odds: AUC ${radar.odds.auc}, Brier ${radar.odds.brier} (base ${radar.odds.baseBrier}), universe ${radar.odds.universe}\n` +
     `verdicts: ${JSON.stringify(radar.verdictCounts)}; wrote board.json, data.js, dashboard (${dash.length} files), screenshots (${shots.length}), dossier.json to ${out}\n`,

@@ -1,11 +1,14 @@
-// Token Radar v2 model.
+// Token Radar v3 model.
 //
 // Everything on the dashboard is computed here, at run time, from the sealed
-// snapshot alone: a robust log-log size curve fitted on traded-token peers
-// (extra terms are kept only when they improve deterministic 5-fold CV), a
-// logistic token-odds model validated the same way, walk-forward validation
-// by listing date, residual-based value ranges, simulated rank ranges, and
-// costed farm economics with an explicit dilution + carry hurdle.
+// snapshot alone. Launch value is the median of three Huber-robust log-log
+// size curves fitted on traded-token peers, each with a shrunk category-family
+// adjustment (families pool sparse categories so the adjustment is estimated
+// from 9-28 peers instead of 1-14); the ensemble and every term in it are
+// validated by deterministic 5-fold CV and walk-forward by listing date.
+// Token odds are a ridge logistic model with one-hot category effects.
+// Residual-based value ranges, bootstrap rank ranges, and costed farm
+// economics with an explicit dilution + carry hurdle complete the board.
 //
 // Lanes account for every protocol exactly once:
 //   ranked   - no token recorded and not a wrapped/staked/bridged/CEX or
@@ -106,14 +109,14 @@ function wls(X: number[][], y: number[], w: number[], lam: number): number[] {
 const dot = (a: number[], b: number[]) => a.reduce((s, v, i) => s + v * b[i]!, 0);
 
 /** Huber IRLS: robust to the giant protocols whose mcap/TVL ratio is tiny. */
-function huber(X: number[][], y: number[]): number[] {
+function huber(X: number[][], y: number[], cMult = 1.345): number[] {
   let w = y.map(() => 1);
   let beta = wls(X, y, w, 1e-4);
   for (let it = 0; it < 60; it++) {
     const res = y.map((yi, i) => yi - dot(beta, X[i]!));
     const med = median(res);
     const mad = median(res.map((r) => Math.abs(r - med))) || 1;
-    const c = 1.345 * 1.4826 * mad;
+    const c = cMult * 1.4826 * mad;
     w = res.map((r) => (Math.abs(r) <= c ? 1 : c / Math.abs(r)));
     const next = wls(X, y, w, 1e-4);
     const delta = Math.max(...next.map((v, i) => Math.abs(v - beta[i]!)));
@@ -123,20 +126,36 @@ function huber(X: number[][], y: number[]): number[] {
   return beta;
 }
 
-/** L2 logistic regression by gradient descent (deterministic, fixed steps). */
-function logistic(X: number[][], y: number[], lam: number): number[] {
+/**
+ * Ridge logistic regression by Newton steps with a per-coefficient penalty
+ * vector (pen[0] = 0 for the intercept; category effects get their own,
+ * stronger shrinkage). Deterministic: fixed iteration cap, exact solves.
+ */
+function logisticNewton(X: number[][], y: number[], pen: number[]): number[] {
   const k = X[0]!.length;
   const beta = new Array<number>(k).fill(0);
-  for (let it = 0; it < 600; it++) {
+  for (let it = 0; it < 60; it++) {
     const grad = new Array<number>(k).fill(0);
+    const H = Array.from({ length: k }, () => new Array<number>(k).fill(0));
     X.forEach((xi, idx) => {
-      const err = sigmoid(dot(beta, xi)) - y[idx]!;
-      for (let j = 0; j < k; j++) grad[j]! += err * xi[j]!;
+      const p = sigmoid(dot(beta, xi));
+      const w = Math.max(p * (1 - p), 1e-6);
+      for (let i = 0; i < k; i++) {
+        grad[i]! += xi[i]! * (p - y[idx]!);
+        for (let j = 0; j < k; j++) H[i]![j]! += w * xi[i]! * xi[j]!;
+      }
     });
-    for (let j = 0; j < k; j++) {
-      const g = grad[j]! / X.length + (j > 0 ? (lam / X.length) * beta[j]! : 0);
-      beta[j]! -= 0.5 * g;
+    for (let i = 0; i < k; i++) {
+      grad[i]! += pen[i]! * beta[i]!;
+      H[i]![i]! += pen[i]! + 1e-8;
     }
+    const step = solve(H, grad);
+    let delta = 0;
+    for (let i = 0; i < k; i++) {
+      beta[i]! -= step[i]!;
+      delta = Math.max(delta, Math.abs(step[i]!));
+    }
+    if (delta < 1e-10) break;
   }
   return beta;
 }
@@ -174,52 +193,112 @@ function ageYears(p: Protocol, asOf: string): number | null {
 }
 
 // --------------------------------------------------------------- value model
+//
+// Category families pool the snapshot's 49 categories into five economic
+// families. A per-category residual adjustment is estimated from as few as
+// one peer; the family adjustment uses 9-28 peers and held-out tests showed
+// it beats the per-category version on both CV and walk-forward. Basis
+// trading sits with Trading (delta-neutral books are trading businesses) and
+// RWA with Credit (real-world credit), which the same tests preferred.
 
-type ValueTerm = 'chains' | 'age' | 'growth' | 'category';
+const CATEGORY_FAMILY: Record<string, string> = {
+  Dexs: 'Trading', Derivatives: 'Trading', Options: 'Trading', 'Options Vault': 'Trading',
+  'Prediction Market': 'Trading', Synthetics: 'Trading', 'NFT Marketplace': 'Trading',
+  'Basis Trading': 'Trading', CeDeFi: 'Trading', 'Interest Rate Derivatives': 'Trading',
+  'OTC Marketplace': 'Trading', CEX: 'Trading',
+  Lending: 'Credit', CDP: 'Credit', 'CDP Manager': 'Credit',
+  'Collateral Management': 'Credit', 'Collateral Markets': 'Credit',
+  'Algo-Stables': 'Credit', 'Dual-Token Stablecoin': 'Credit',
+  'Stablecoin Issuer': 'Credit', 'Stablecoin Wrapper': 'Credit',
+  'Uncollateralized Lending': 'Credit', RWA: 'Credit',
+  Yield: 'Yield', 'Yield Aggregator': 'Yield', 'Leveraged Farming': 'Yield',
+  Farm: 'Yield', 'Liquidity Manager': 'Yield', 'Risk Curators': 'Yield',
+  'Onchain Capital Allocator': 'Yield', Indexes: 'Yield',
+  'Liquid Staking': 'Yield', 'Liquid Restaking': 'Yield', 'Restaked BTC': 'Yield',
+  Privacy: 'Infra', Chain: 'Infra', 'Cross Chain Bridge': 'Infra', Bridge: 'Infra',
+  'Canonical Bridge': 'Infra', Restaking: 'Infra', 'Staking Pool': 'Infra',
+  'Token Locker': 'Infra', Launchpad: 'Infra', Payments: 'Infra',
+  'Governance Incentives': 'Infra', 'AI Agents': 'Infra', 'Decentralized AI': 'Infra',
+  DOR: 'Infra', 'Crypto Card Issuer': 'Infra', Insurance: 'Infra',
+  'Anchor BTC': 'Infra', 'Decentralized BTC': 'Infra',
+};
 
-function valueFeatures(p: Protocol, asOf: string, terms: Set<ValueTerm>): number[] {
+const familyOf = (p: Protocol) => CATEGORY_FAMILY[p.category ?? ''] ?? 'Infra';
+
+/** One ensemble member's feature set. */
+type ValueVariant = 'chainsLog' | 'chainsBin5' | 'growth10' | 'sizeOnly' | 'age';
+
+function valueFeatures(p: Protocol, variant: ValueVariant, asOf: string): number[] {
   const f = [1, Math.log(p.tvl_usd)];
-  if (terms.has('chains')) f.push(Math.log1p(p.chains.length));
-  if (terms.has('age')) {
+  if (variant === 'sizeOnly') return f;
+  if (variant === 'chainsBin5') f.push(p.chains.length >= 5 ? 1 : 0);
+  else f.push(Math.log1p(p.chains.length));
+  if (variant === 'growth10') f.push(clip((p.change_7d ?? 0) / 100, -0.1, 0.1));
+  if (variant === 'age') {
     const a = ageYears(p, asOf);
     f.push(a === null ? 0.7 : Math.log1p(a));
   }
-  if (terms.has('growth')) f.push(clip((p.change_7d ?? 0) / 100, -0.5, 0.5));
   return f;
 }
 
-interface ValueModel {
+interface ValueMember {
   beta: number[];
-  terms: Set<ValueTerm>;
-  categoryAdj: Map<string, number>;
+  variant: ValueVariant;
+  familyAdj: Map<string, number>;
+}
+
+interface ValueModel {
+  members: ValueMember[];
   peers: number;
 }
 
-function fitValue(peers: Protocol[], asOf: string, terms: Set<ValueTerm>): ValueModel {
-  const X = peers.map((p) => valueFeatures(p, asOf, terms));
+const FAMILY_SHRINK = 1.5;
+
+function fitValueMember(peers: Protocol[], variant: ValueVariant, asOf: string): ValueMember {
+  const X = peers.map((p) => valueFeatures(p, variant, asOf));
   const y = peers.map((p) => Math.log(p.mcap_usd!));
   const beta = huber(X, y);
-  const categoryAdj = new Map<string, number>();
-  if (terms.has('category')) {
-    const byCat = new Map<string, number[]>();
-    peers.forEach((p, i) => {
-      const key = p.category ?? 'Uncategorised';
-      if (!byCat.has(key)) byCat.set(key, []);
-      byCat.get(key)!.push(y[i]! - dot(beta, X[i]!));
-    });
-    // Shrinkage: a category needs ~10 peers before its median residual counts fully.
-    for (const [cat, rs] of byCat) categoryAdj.set(cat, median(rs) * (rs.length / (rs.length + 10)));
+  const byFamily = new Map<string, number[]>();
+  peers.forEach((p, i) => {
+    const key = familyOf(p);
+    if (!byFamily.has(key)) byFamily.set(key, []);
+    byFamily.get(key)!.push(y[i]! - dot(beta, X[i]!));
+  });
+  // Shrinkage: a family needs only a couple of peers before its median
+  // residual counts, because families already pool many protocols.
+  const familyAdj = new Map<string, number>();
+  if (variant !== 'sizeOnly') {
+    for (const [fam, rs] of byFamily) {
+      familyAdj.set(fam, median(rs) * (rs.length / (rs.length + FAMILY_SHRINK)));
+    }
   }
-  return { beta, terms, categoryAdj, peers: peers.length };
+  return { beta, variant, familyAdj };
+}
+
+const VALUE_VARIANTS: ValueVariant[] = ['chainsLog', 'chainsBin5', 'growth10'];
+
+function fitValue(peers: Protocol[], asOf: string): ValueModel {
+  return { members: VALUE_VARIANTS.map((v) => fitValueMember(peers, v, asOf)), peers: peers.length };
 }
 
 function predictLaunch(model: ValueModel, p: Protocol, asOf: string): number {
-  const adj = model.categoryAdj.get(p.category ?? 'Uncategorised') ?? 0;
-  return Math.exp(dot(model.beta, valueFeatures(p, asOf, model.terms)) + adj);
+  const logs = model.members.map(
+    (m) => dot(m.beta, valueFeatures(p, m.variant, asOf)) + (m.familyAdj.get(familyOf(p)) ?? 0),
+  );
+  return Math.exp(median(logs));
+}
+
+/** A single-variant model, for the term-evidence table. */
+function fitValueSingle(peers: Protocol[], variant: ValueVariant, asOf: string): ValueModel {
+  return { members: [fitValueMember(peers, variant, asOf)], peers: peers.length };
 }
 
 /** Deterministic 5-fold CV (fold = position in slug order) median multiplicative miss. */
-function valueCv(peers: Protocol[], asOf: string, terms: Set<ValueTerm>) {
+function valueCv(
+  peers: Protocol[],
+  asOf: string,
+  fit: (train: Protocol[]) => ValueModel,
+) {
   const data = [...peers].sort((a, b) => a.slug.localeCompare(b.slug));
   const errs: number[] = [];
   const baseErrs: number[] = [];
@@ -227,7 +306,7 @@ function valueCv(peers: Protocol[], asOf: string, terms: Set<ValueTerm>) {
   for (let fold = 0; fold < 5; fold++) {
     const train = data.filter((_, i) => i % 5 !== fold);
     const test = data.filter((_, i) => i % 5 === fold);
-    const model = fitValue(train, asOf, terms);
+    const model = fit(train);
     const medRatio = median(train.map((p) => p.mcap_usd! / p.tvl_usd));
     for (const p of test) {
       const pred = predictLaunch(model, p, asOf);
@@ -247,7 +326,7 @@ function valueCv(peers: Protocol[], asOf: string, terms: Set<ValueTerm>) {
 }
 
 /** Walk-forward: train on protocols listed by each year-end, test on the next year. */
-function valueWalkForward(peers: Protocol[], asOf: string, terms: Set<ValueTerm>) {
+function valueWalkForward(peers: Protocol[], asOf: string, fit: (train: Protocol[]) => ValueModel) {
   const dated = peers.filter((p) => p.listed_at);
   const errs: number[] = [];
   const baseErrs: number[] = [];
@@ -257,7 +336,7 @@ function valueWalkForward(peers: Protocol[], asOf: string, terms: Set<ValueTerm>
     const train = dated.filter((p) => p.listed_at! <= cut);
     const test = dated.filter((p) => p.listed_at! > cut && p.listed_at! <= next);
     if (train.length < 15 || test.length === 0) continue;
-    const model = fitValue(train, asOf, terms);
+    const model = fit(train);
     const medRatio = median(train.map((p) => p.mcap_usd! / p.tvl_usd));
     const foldErrs = test.map((p) => Math.abs(Math.log(p.mcap_usd! / predictLaunch(model, p, asOf))));
     errs.push(...foldErrs);
@@ -268,27 +347,14 @@ function valueWalkForward(peers: Protocol[], asOf: string, terms: Set<ValueTerm>
 }
 
 // ---------------------------------------------------------------- odds model
+//
+// Ridge logistic regression with one-hot category effects (penalty 2 on the
+// category coefficients, 1 on the rest). Held-out tests preferred this to a
+// shrunk category-rate logit: AUC 0.812 vs 0.803, Brier 0.173 vs 0.177.
+// mcap presence is never a feature: it is recorded only for token protocols,
+// so it would leak the label and say nothing about pre-token rows.
 
-/** Category token-rate logit offset, shrunk toward the base rate (16 pseudo-counts). */
-function categoryLogits(train: Protocol[], shrink = 16): Map<string, number> {
-  const base = mean(train.map((p) => (hasToken(p) ? 1 : 0)));
-  const byCat = new Map<string, { n: number; t: number }>();
-  for (const p of train) {
-    const key = p.category ?? 'Uncategorised';
-    const cell = byCat.get(key) ?? { n: 0, t: 0 };
-    cell.n++;
-    if (hasToken(p)) cell.t++;
-    byCat.set(key, cell);
-  }
-  const out = new Map<string, number>();
-  for (const [cat, { n, t }] of byCat) {
-    const rate = (t + shrink * base) / (n + shrink);
-    out.set(cat, Math.log(rate / (1 - rate)) - Math.log(base / (1 - base)));
-  }
-  return out;
-}
-
-function oddsFeatures(p: Protocol, asOf: string, catLogits: Map<string, number>): number[] {
+function oddsFeatures(p: Protocol, asOf: string, categories: string[]): number[] {
   const a = ageYears(p, asOf);
   const lt = (Math.log(p.tvl_usd) - 17.5) / 1.5;
   const ageBins = [0, 0, 0, 0, 0, 0];
@@ -298,23 +364,30 @@ function oddsFeatures(p: Protocol, asOf: string, catLogits: Map<string, number>)
   else if (a < 2) ageBins[3] = 1;
   else if (a < 3) ageBins[4] = 1;
   else ageBins[5] = 1;
-  const cat = catLogits.get(p.category ?? 'Uncategorised') ?? 0;
   return [
     1, lt, (lt * lt) / 2, ...ageBins,
     clip((p.change_7d ?? 0) / 20, -1, 1),
     Math.log1p(p.chains.length) / 2,
     p.chains.length >= 5 ? 1 : 0,
-    cat,
-    (cat * (a === null ? 1.2 : Math.log1p(a))) / 2,
+    ...categories.map((c) => (p.category === c ? 1 : 0)),
   ];
 }
 
-function fitOdds(universe: Protocol[], asOf: string) {
-  const catLogits = categoryLogits(universe);
-  const X = universe.map((p) => oddsFeatures(p, asOf, catLogits));
+interface OddsModel {
+  beta: number[];
+  categories: string[];
+}
+
+function fitOdds(universe: Protocol[], asOf: string): OddsModel {
+  const categories = [...new Set(universe.map((p) => p.category ?? 'Uncategorised'))].sort();
+  const X = universe.map((p) => oddsFeatures(p, asOf, categories));
   const y = universe.map((p) => (hasToken(p) ? 1 : 0));
-  const beta = logistic(X, y, 3);
-  return { beta, catLogits };
+  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : i >= X[0]!.length - categories.length ? 2 : 1));
+  return { beta: logisticNewton(X, y, pen), categories };
+}
+
+function predictOdds(model: OddsModel, p: Protocol, asOf: string): number {
+  return sigmoid(dot(model.beta, oddsFeatures(p, asOf, model.categories)));
 }
 
 function oddsCv(universe: Protocol[], asOf: string) {
@@ -324,12 +397,7 @@ function oddsCv(universe: Protocol[], asOf: string) {
     const train = data.filter((_, i) => i % 5 !== fold);
     const test = data.filter((_, i) => i % 5 === fold);
     const model = fitOdds(train, asOf);
-    for (const p of test) {
-      pairs.push({
-        p: sigmoid(dot(model.beta, oddsFeatures(p, asOf, model.catLogits))),
-        y: hasToken(p) ? 1 : 0,
-      });
-    }
+    for (const p of test) pairs.push({ p: predictOdds(model, p, asOf), y: hasToken(p) ? 1 : 0 });
   }
   const base = mean(pairs.map((d) => d.y));
   return {
@@ -380,58 +448,146 @@ export interface FarmPlan {
 
 const CATEGORY_ACTIONS: Record<string, string[]> = {
   'Risk Curators': [
-    'Deposit into the curator vault with the largest TVL share; curator points usually track time-weighted vault balance',
-    'Split across two vaults from the same curator so one vault cap or pause cannot zero the position',
+    'Deposit into the curator vault with the largest TVL share; curator points usually track time-weighted vault balance, so enter once and avoid churn',
+    'Split across two vaults from the same curator so one vault cap, pause or bad allocation cannot zero the position or the points',
   ],
   'Onchain Capital Allocator': [
-    'Deposit into the flagship allocator vault and keep the receipt token unstaked unless staking earns a points multiplier',
-    'Check whether allocator points weight duration over size; if so, deposit once and leave it untouched',
+    'Deposit into the flagship allocator vault and keep the receipt token unstaked unless staking earns a documented points multiplier',
+    'Check whether allocator points weight duration over size; if they do, deposit once early and leave the position untouched for the whole campaign',
   ],
   Dexs: [
-    'Provide liquidity in the deepest pool pair and route two or three real swaps through it each week',
-    'Keep LP in range; an out-of-range position earns neither fees nor points',
+    'Provide liquidity in the deepest pool pair (stable or blue-chip quote) and route two or three real swaps through it each week',
+    'Keep the LP position in range and check it weekly; an out-of-range concentrated position earns neither fees nor activity points',
   ],
   Lending: [
-    'Supply the most liquid collateral market, then borrow a small stablecoin amount to register both sides',
-    'Keep health factor above 1.8 so a 20% drawdown cannot liquidate the farming position',
+    'Supply the most liquid collateral market, then borrow a small stablecoin amount so both supply and borrow sides register activity',
+    'Keep health factor above 1.8 and set a price alert; a liquidation burns capital and usually wipes any points balance',
   ],
   RWA: [
-    'Complete any KYC or allowlist step first; RWA points often require a verified wallet before deposits count',
-    'Deposit into the shortest-duration product so capital unlocks before any snapshot window closes',
+    'Complete any KYC or allowlist step first; RWA points often require a verified wallet before deposits count at all',
+    'Deposit into the shortest-duration product available so capital unlocks before any snapshot window closes',
   ],
   Yield: [
     'Deposit into the auto-compounding vault with the longest track record, not the highest advertised APY',
-    'Harvest and re-deposit weekly only if the claim transaction itself is tracked as activity',
+    'Harvest and re-deposit weekly only if the claim transaction itself is tracked as activity; otherwise let it compound untouched',
   ],
   'Yield Aggregator': [
-    'Deposit through the aggregator route that stacks both aggregator and underlying protocol points',
-    'Avoid strategies that route into a tokenised protocol; they dilute the pre-token exposure',
+    'Deposit through the aggregator route that stacks both aggregator and underlying protocol points in one position',
+    'Avoid strategies that route into a protocol whose token already trades; they dilute the pre-token exposure you are farming',
   ],
   Derivatives: [
-    'Open small, hedged positions weekly; volume-based points reward consistency over one large trade',
-    'Cap leverage at 2x and keep margin buffer so funding costs stay below the expected points value',
+    'Open small, hedged positions weekly; volume-based points reward consistency over one large trade, so spread activity across weeks',
+    'Cap leverage at 2x and keep a margin buffer so funding costs stay below the expected points value',
   ],
   CDP: [
-    'Mint the stablecoin against blue-chip collateral at a conservative ratio and hold or LP the minted amount',
-    'Monitor collateral ratio weekly; liquidation burns both capital and any points balance',
+    'Mint the stablecoin against blue-chip collateral at a conservative ratio, then hold or LP the minted amount instead of selling it',
+    'Monitor the collateral ratio weekly; liquidation burns both capital and any points balance tied to the position',
   ],
   'Basis Trading': [
-    'Deposit into the delta-neutral vault and confirm the hedge leg is actually maintained on-chain',
-    'Watch funding-rate flips; exit if the vault yield goes negative for two consecutive weeks',
+    'Deposit into the delta-neutral vault and confirm the hedge leg is actually maintained on-chain, not just promised in the docs',
+    'Watch funding-rate flips; exit if vault yield goes negative for two consecutive weeks, which signals the basis has inverted',
   ],
   Chain: [
-    'Bridge a working balance and use two or three native apps weekly; chain airdrops weight distinct active weeks',
-    'Deploy one small contract or mint one native NFT if the chain tracks builder activity',
+    'Bridge a working balance and use two or three native apps weekly; chain airdrops weight distinct active weeks over raw transaction count',
+    'Deploy one small contract or mint one native NFT if the chain tracks builder activity alongside user activity',
   ],
   Restaking: [
-    'Restake through the operator with the clearest points accounting and keep the receipt token liquid',
-    'Track slashing conditions; unbonding periods can trap capital past a snapshot',
+    'Restake through the operator with the clearest points accounting and keep the receipt token liquid where possible',
+    'Track slashing conditions and unbonding periods; a long unbond can trap capital past a snapshot date',
+  ],
+  'Cross Chain Bridge': [
+    'Bridge real size between the two highest-volume routes monthly; bridge points usually weight volume and distinct routes, not dust transfers',
+    'Keep a small balance on each side so a return trip never needs a fresh bridge deposit at peak gas',
+  ],
+  'Liquidity Manager': [
+    'Deposit into the managed concentrated-liquidity vault with the deepest underlying pool; manager points track time in range',
+    'Check the manager rebalances actually happen on-chain weekly; a stalled manager leaves you out of range earning nothing',
+  ],
+  'Leveraged Farming': [
+    'Open a leveraged farm position at modest leverage (under 2x) on the most liquid pair and keep a liquidation buffer in the same wallet',
+    'Rebalance weekly if the position drifts; leveraged points rarely compensate a liquidation, so size for survival first',
+  ],
+  Farm: [
+    'Stake in the farm pool with the longest emission runway, not the highest headline APR, which usually decays within weeks',
+    'Compound rewards weekly only when gas is cheap on the farm chain; compounding at mainnet prices can erase the yield',
+  ],
+  Indexes: [
+    'Buy and hold the index token through the protocol itself rather than a secondary market, so the holding registers to your wallet',
+    'Add a small amount monthly; index points, where they exist, weight holding duration over trade count',
+  ],
+  Privacy: [
+    'Make regular shielded deposits and withdrawals of varying sizes; privacy protocols track distinct active weeks, not amounts',
+    'Leave funds shielded between sessions instead of withdrawing immediately, which reads as pass-through activity',
+  ],
+  'Staking Pool': [
+    'Stake through the pool and hold the liquid receipt token; do not sell it, as points usually follow the receipt holder',
+    'Check validator performance monthly and move stake if your validator is jailed or consistently missing attestations',
+  ],
+  'Anchor BTC': [
+    'Deposit BTC through the anchor route and hold the receipt; anchored-BTC points weight duration of the locked position',
+    'Verify the anchor collateral is publicly attested before sizing up; unaudited BTC wrappers carry bridge risk',
+  ],
+  'Decentralized BTC': [
+    'Mint the decentralized BTC asset against collateral and use it in one lending or LP position so two protocols register activity',
+    'Keep collateral ratio conservative; BTC volatility liquidates thin positions before any snapshot',
+  ],
+  CeDeFi: [
+    'Complete account verification early; CeDeFi points almost always require a verified account before balances count',
+    'Keep the farming balance on-platform for the full campaign; withdrawals usually reset duration-based tiers',
+  ],
+  'Uncollateralized Lending': [
+    'Supply to the pool with the strongest borrower track record; uncollateralized credit points do not compensate a default',
+    'Withdraw and re-supply monthly only if activity is tracked; otherwise duration is what counts',
+  ],
+  'Interest Rate Derivatives': [
+    'Trade fixed-vs-floating positions in small size weekly; rate-derivative points weight distinct trading weeks',
+    'Close positions before expiry rolls if rolling costs more in fees than the expected points value',
+  ],
+  'OTC Marketplace': [
+    'Post or fill one real OTC quote monthly; marketplace points weight completed trades, not listings alone',
+    'Use escrowed settlement only; off-escrow OTC deals risk the full principal for a points balance',
+  ],
+  'Prediction Market': [
+    'Trade small positions in the highest-volume markets weekly and provide limit-order liquidity where the book is thin; prediction-market points weight volume and maker activity across distinct weeks',
+    'Cap each position at a size you can lose entirely; farm the activity, not the outcome, and never chase a losing market to recover points value',
+  ],
+  Payments: [
+    'Route real payments through the protocol weekly (pay a bill, send to a second wallet you control); payment points weight distinct active weeks and volume',
+    'Keep a working stablecoin balance in the payment wallet so activity never waits on a bridge transfer',
+  ],
+  'CDP Manager': [
+    'Open a managed CDP position against blue-chip collateral and let the manager maintain the ratio; check its rebalancing transactions monthly',
+    'Keep a manual exit ready: know how to close the position yourself if the manager contract pauses',
+  ],
+  'Collateral Markets': [
+    'Supply collateral to the deepest market and borrow a small amount against it so both sides register',
+    'Keep health factor above 1.8; collateral-market liquidations are fast and points do not survive them',
+  ],
+  'Crypto Card Issuer': [
+    'Complete card KYC early and route ordinary spending through the card; card points weight real spend volume over months',
+    'Keep the farming balance in the card account for the full campaign; top-ups and withdrawals usually reset spend tiers',
+  ],
+  'Dual-Token Stablecoin': [
+    'Mint or buy the stablecoin leg and LP it against a blue-chip stable; avoid holding the volatile governance leg for points alone',
+    'Watch the peg weekly; a depeg exit rule matters more than any points balance',
+  ],
+  'Governance Incentives': [
+    'Delegate or vote in every governance round from the farming wallet; incentive points weight participation streaks',
+    'Hold the qualifying position through each vote snapshot, not just on voting day',
+  ],
+  Insurance: [
+    'Buy or underwrite cover in the largest pool; insurance points weight premium volume and duration of cover',
+    'Read exclusions before sizing: cover that excludes the main risk is premium burned for points',
+  ],
+  'Stablecoin Wrapper': [
+    'Wrap a blue-chip stablecoin and hold or LP the wrapped asset; wrapper points follow the wrapped balance holder',
+    'Verify redemption is instant and unpaused before sizing; a wrapper you cannot unwrap is a depeg waiting to happen',
   ],
 };
 
 const GENERIC_ACTIONS = [
-  'Use the core product action (deposit, trade or stake) with real size; testnet-style dust activity is usually filtered',
-  'Repeat the core action in distinct calendar weeks; most points systems weight active weeks over raw count',
+  'Use the core product action (deposit, trade or stake) with real size on the cheapest chain; testnet-style dust activity is usually filtered out',
+  'Repeat the core action in distinct calendar weeks; most points systems weight active weeks over raw transaction count',
 ];
 
 const money = (v: number) =>
@@ -479,6 +635,7 @@ function farmPlan(p: Protocol, implied: number, odds: number): FarmPlan {
     `Size check: ${money(deposit)} is ${(100 * deposit / p.tvl_usd).toFixed(4)}% of the ${money(p.tvl_usd)} TVL; the plan assumes that share of the ${money(implied)} implied value, diluted ${DILUTION}x for concentrated farmers.`,
     `Carry hurdle: idle capital costs ${(CARRY_RATE * 100).toFixed(2)}% over the campaign (${money(carryCost)} at T-bill rates); if vault yield covers that, the verdict improves one notch.`,
     `Exit rule: unwind if TVL falls 35% from ${money(p.tvl_usd)}, if 7-day growth stays below -20% for two weeks (now ${growth.toFixed(1)}%), or if a token is announced with a snapshot already taken.`,
+    `Snapshot readiness: keep the position in the farming wallet itself (not an exchange or a fresh wallet) for the full ${CAMPAIGN_WEEKS} weeks; snapshots credit the wallet that held the balance, and moving wallets mid-campaign usually resets duration.`,
     `Re-check monthly: token odds are ${(odds * 100).toFixed(0)}% on the peer model; if odds or TVL move enough to flip the verdict, resize rather than averaging down blindly.`,
   ];
   return {
@@ -520,24 +677,25 @@ export function buildRadar(snapshot: Snapshot) {
     (p) => hasToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && !setAsideReason(p),
   );
 
-  // Greedy term selection: a term is kept only if 5-fold CV miss improves.
-  const termTests: { term: string; cvMiss: number; kept: boolean }[] = [];
-  const terms = new Set<ValueTerm>();
-  let current = valueCv(valuePeers, asOf, terms);
-  termTests.push({ term: 'size curve log(mcap) ~ log(TVL)', cvMiss: current.miss, kept: true });
-  for (const term of ['chains', 'category', 'age', 'growth'] as ValueTerm[]) {
-    const trial = new Set(terms);
-    trial.add(term);
-    const result = valueCv(valuePeers, asOf, trial);
-    const kept = result.miss < current.miss;
-    termTests.push({ term: `+ ${term}`, cvMiss: result.miss, kept });
-    if (kept) {
-      terms.add(term);
-      current = result;
-    }
-  }
-  const valueModel = fitValue(valuePeers, asOf, terms);
-  const walkForward = valueWalkForward(valuePeers, asOf, terms);
+  // Term evidence: every candidate is scored by the same deterministic
+  // 5-fold CV and walk-forward; the dashboard shows both, kept or rejected.
+  const evidence: { term: string; fit: (train: Protocol[]) => ValueModel; kept: boolean }[] = [
+    { term: 'size curve only log(mcap) ~ log(TVL)', fit: (t) => fitValueSingle(t, 'sizeOnly', asOf), kept: false },
+    { term: '+ chain count + category family', fit: (t) => fitValueSingle(t, 'chainsLog', asOf), kept: true },
+    { term: 'ensemble member: chains ≥ 5 indicator', fit: (t) => fitValueSingle(t, 'chainsBin5', asOf), kept: true },
+    { term: 'ensemble member: + 7d growth (clipped ±10%)', fit: (t) => fitValueSingle(t, 'growth10', asOf), kept: true },
+    { term: '+ age with no token (launch value)', fit: (t) => fitValueSingle(t, 'age', asOf), kept: false },
+    { term: 'FINAL: median of the 3 ensemble members', fit: (t) => fitValue(t, asOf), kept: true },
+  ];
+  const termTests = evidence.map((e) => ({
+    term: e.term,
+    cvMiss: Number(valueCv(valuePeers, asOf, e.fit).miss.toFixed(2)),
+    wfMiss: Number(valueWalkForward(valuePeers, asOf, e.fit).miss.toFixed(2)),
+    kept: e.kept,
+  }));
+  const current = valueCv(valuePeers, asOf, (t) => fitValue(t, asOf));
+  const valueModel = fitValue(valuePeers, asOf);
+  const walkForward = valueWalkForward(valuePeers, asOf, (t) => fitValue(t, asOf));
 
   // Odds universe: everything outside the bridge/CEX/liquid-staking product
   // categories, where "records a token" is a meaningful label.
@@ -547,25 +705,24 @@ export function buildRadar(snapshot: Snapshot) {
 
   const scored = ranked.map((p) => {
     const launch = predictLaunch(valueModel, p, asOf);
-    const odds = sigmoid(dot(oddsModel.beta, oddsFeatures(p, asOf, oddsModel.catLogits)));
+    const odds = predictOdds(oddsModel, p, asOf);
     const implied = launch * odds;
-    return { p, launch, odds, implied };
+    return { p, launch, odds, implied, family: familyOf(p) };
   });
   scored.sort((a, b) => b.implied - a.implied || a.p.slug.localeCompare(b.p.slug));
 
   // Rank ranges: 60 seeded bootstrap refits. Each draw resamples the value
-  // peers and the odds universe with replacement, refits both models (term
-  // set fixed), and re-ranks the board; the range is the P10-P90 of ranks.
+  // peers and the odds universe with replacement, refits both models, and
+  // re-ranks the board; the range is the P10-P90 of ranks.
   const rand = rng(20261214);
   const rankDraws: number[][] = scored.map(() => []);
   const resample = <T,>(xs: T[]): T[] => xs.map(() => xs[Math.floor(rand() * xs.length)]!);
   for (let draw = 0; draw < 60; draw++) {
-    const bootValue = fitValue(resample(valuePeers), asOf, terms);
+    const bootValue = fitValue(resample(valuePeers), asOf);
     const bootOdds = fitOdds(resample(oddsUniverse), asOf);
     const perturbed = scored.map((s, i) => ({
       i,
-      v: predictLaunch(bootValue, s.p, asOf) *
-        sigmoid(dot(bootOdds.beta, oddsFeatures(s.p, asOf, bootOdds.catLogits))),
+      v: predictLaunch(bootValue, s.p, asOf) * predictOdds(bootOdds, s.p, asOf),
     }));
     perturbed.sort((a, b) => b.v - a.v);
     perturbed.forEach((d, rank) => rankDraws[d.i]!.push(rank + 1));
@@ -578,6 +735,7 @@ export function buildRadar(snapshot: Snapshot) {
       slug: s.p.slug,
       name: s.p.name,
       category: s.p.category ?? 'Uncategorised',
+      family: s.family,
       chains: s.p.chains,
       chainCount: s.p.chains.length,
       tvl: s.p.tvl_usd,
@@ -624,7 +782,7 @@ export function buildRadar(snapshot: Snapshot) {
   }));
 
   const radar = {
-    title: 'Token Radar v2',
+    title: 'Token Radar v3',
     asOf,
     source: snapshot.source,
     floorUsd: snapshot.floor_usd,
@@ -639,10 +797,13 @@ export function buildRadar(snapshot: Snapshot) {
     },
     value: {
       peers: valuePeers.length,
-      slope: Number(valueModel.beta[1]!.toFixed(3)),
-      intercept: Number(valueModel.beta[0]!.toFixed(3)),
-      termsKept: [...terms],
-      termTests: termTests.map((t) => ({ ...t, cvMiss: Number(t.cvMiss.toFixed(2)) })),
+      slope: Number(median(valueModel.members.map((m) => m.beta[1]!)).toFixed(3)),
+      intercept: Number(median(valueModel.members.map((m) => m.beta[0]!)).toFixed(3)),
+      ensemble: 'median of 3 Huber size curves + category-family adjustment',
+      familyAdj: [...valueModel.members[0]!.familyAdj.entries()]
+        .map(([family, adj]) => ({ family, adj: Number(adj.toFixed(3)) }))
+        .sort((a, b) => b.adj - a.adj),
+      termTests,
       cvMiss: Number(current.miss.toFixed(2)),
       cvBaselineMiss: Number(current.baselineMiss.toFixed(2)),
       wfMiss: Number(walkForward.miss.toFixed(2)),

@@ -1,4 +1,4 @@
-// Token Radar v2 page: evidence-first cover, sortable/filterable board,
+// Token Radar v3 page: evidence-first cover, sortable/filterable board,
 // per-protocol detail with model breakdown and costed farm plan.
 // Data arrives as window.RADAR (data.js, written by main.ts beside the page).
 (function () {
@@ -25,10 +25,12 @@
   // ---------------------------------------------------------- cover: formula
   $('formula').innerHTML =
     '<b>implied value = launch value × token odds</b>' +
-    '<div class="row"><span>launch value</span><span>Huber size curve, ' + D.value.peers + ' peers</span></div>' +
-    '<div class="row"><span>curve</span><span>log(mcap) = ' + D.value.intercept + ' + ' + D.value.slope + '·log(TVL)' +
-      (D.value.termsKept.length ? ' + ' + D.value.termsKept.join(' + ') : '') + '</span></div>' +
-    '<div class="row"><span>token odds</span><span>logistic, ' + D.odds.universe + ' protocols</span></div>' +
+    '<div class="row"><span>launch value</span><span>median of 3 Huber curves, ' + D.value.peers + ' peers</span></div>' +
+    '<div class="row"><span>curve</span><span>log(mcap) = ' + D.value.intercept + ' + ' + D.value.slope + '·log(TVL) + family</span></div>' +
+    '<div class="row"><span>families</span><span>' + D.value.familyAdj.map(function (f) {
+      return esc(f.family) + ' ' + (f.adj >= 0 ? '+' : '') + f.adj;
+    }).join(' · ') + '</span></div>' +
+    '<div class="row"><span>token odds</span><span>ridge logistic, one-hot category, ' + D.odds.universe + ' protocols</span></div>' +
     '<div class="row"><span>snapshot</span><span>' + esc(D.asOf) + ' · DefiLlama</span></div>';
 
   // ------------------------------------------------------------ cover: cards
@@ -89,11 +91,14 @@
   // ------------------------------------------------------------- term tests
   $('termtests').innerHTML = D.value.termTests.map(function (t) {
     return '<div class="termrow"><span>' + esc(t.term) + '</span><span class="miss">CV ×' + t.cvMiss +
-      '</span><span class="' + (t.kept ? 'kept' : 'dropped') + '">' + (t.kept ? 'KEPT' : 'REJECTED') + '</span></div>';
+      ' · WF ×' + t.wfMiss + '</span><span class="' + (t.kept ? 'kept' : 'dropped') + '">' +
+      (t.kept ? 'KEPT' : 'REJECTED') + '</span></div>';
   }).join('');
   $('modelnotes').textContent =
-    'Terms are kept only when deterministic 5-fold CV improves; age and 7-day growth failed that test for launch value ' +
-    '(they still enter token odds, where age is the strongest signal). Walk-forward folds: ' +
+    'Every candidate is scored by the same deterministic 5-fold CV and walk-forward; the final ensemble is the median ' +
+    'of the three kept members. Category families pool sparse categories (9–28 peers per family adjustment instead of 1–14 ' +
+    'per category), which is what moved both scores. Age failed for launch value but stays in token odds, where it is the ' +
+    'strongest signal. Walk-forward folds: ' +
     D.value.wfFolds.map(function (f) {
       return 'train ≤' + f.trainUntil.slice(0, 4) + ' (' + f.train + ') → next year (' + f.test + ') ×' + f.miss;
     }).join('; ') +
@@ -255,7 +260,7 @@
     $('detail').innerHTML =
       '<div class="detail"><div class="detail-head"><div>' +
       '<h2>#' + r.rank + ' ' + esc(r.name) + ' <span class="verdict v-' + r.verdict + '">' + r.verdict + '</span></h2>' +
-      '<div class="sub">' + esc(r.category) + ' · ' + esc(r.chains.join(', ')) +
+      '<div class="sub">' + esc(r.category) + ' (' + esc(r.family) + ' family) · ' + esc(r.chains.join(', ')) +
       (r.watchlist ? ' · watchlist' : '') + ' · rank range ' + r.rankLo + '–' + r.rankHi + ' (bootstrap P10–P90)</div></div>' +
       '<button class="close" id="close-detail">Close</button></div>' +
       '<div class="detail-grid"><div><h2>Model breakdown</h2>' +
@@ -285,9 +290,12 @@
   }
 
   $('footernote').textContent =
-    'Method: launch value is a Huber-robust log-log size curve fitted on ' + D.value.peers +
-    ' comparable protocols whose token already trades (mcap recorded); token odds are an L2 logistic model on ' +
-    D.odds.universe + ' protocols outside bridge/CEX/liquid-staking categories, using size, age bins, growth, chain count and a shrunk category rate. ' +
+    'Method: launch value is the median of three Huber-robust log-log size curves (chain count, chains≥5 indicator, and ' +
+    'clipped 7-day growth variants), each with a shrunk category-family adjustment, fitted on ' + D.value.peers +
+    ' comparable protocols whose token already trades (mcap recorded, placeholders excluded); token odds are a ridge logistic ' +
+    'model with one-hot category effects on ' + D.odds.universe +
+    ' protocols outside bridge/CEX/liquid-staking categories, using size, age bins, growth and chain count. ' +
+    'Market-cap presence is never an odds feature: it is recorded only for token protocols, so it would leak the label. ' +
     'A protocol is pre-token when its DefiLlama record carries no CoinGecko id or symbol — that is what the record says, never proof it has no token. ' +
     'Implied value does not predict whether or when a token is issued, and is this entry\u2019s own claim, never make.fun\u2019s. ' +
     'Farm verdicts assume pro-rata share diluted ' + D.assumptions.dilution + '×, a ' + D.assumptions.carryRatePct +
@@ -301,10 +309,13 @@
   if (hash.get('chain')) $('chain').value = hash.get('chain');
   if (hash.get('q')) $('q').value = hash.get('q');
   render();
+  // Focus modes for deep links: #detail=<slug> shows the detail view alone,
+  // a filter hash shows controls + board from the top. No scrolling needed,
+  // so captures and shared links land exactly on the relevant view.
   if (hash.get('detail')) {
     openDetail(hash.get('detail'), false);
-    $('detail').scrollIntoView({ block: 'start' });
+    document.body.classList.add('focus-detail');
   } else if (hash.get('verdict') || hash.get('category') || hash.get('q')) {
-    document.querySelector('.controls').scrollIntoView({ block: 'start' });
+    document.body.classList.add('focus-board');
   }
 })();

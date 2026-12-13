@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar v2 — fitted size-curve value × token odds, 758 accounted</title>
+<title>Token Radar v3 — ensemble size-curve value × token odds, 758 accounted</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="hero">
   <div class="hero-top">
     <div>
-      <h1>Token Radar <span class="v2">v2</span></h1>
-      <p class="lede">Which pre-token protocol is worth farming next? Implied value = fitted launch value × token odds, both models validated held-out on the snapshot itself. Every one of the 758 protocols is accounted for below.</p>
+      <h1>Token Radar <span class="v3">v3</span></h1>
+      <p class="lede">Which pre-token protocol is worth farming next? Implied value = launch value × token odds. Launch value is the median of three Huber size curves with category-family adjustments; both models are validated held-out on the snapshot itself, and every one of the 758 protocols is accounted for.</p>
     </div>
     <div class="formula" id="formula"></div>
   </div>
@@ -21,21 +21,6 @@
 </header>
 
 <main>
-  <section class="panel evidence">
-    <div class="evidence-grid">
-      <div>
-        <h2>Evidence first: what was tested, what survived</h2>
-        <div id="termtests"></div>
-        <p class="small" id="modelnotes"></p>
-      </div>
-      <div>
-        <h2>Board map: TVL vs implied value</h2>
-        <canvas id="scatter" width="640" height="360"></canvas>
-        <p class="small">Each dot is a ranked protocol, coloured by farm verdict. The size curve is sub-linear (slope &lt; 1), so mid-size TVL with high token odds outranks giants. Click a dot to open its detail.</p>
-      </div>
-    </div>
-  </section>
-
   <section class="panel controls" aria-label="Board controls">
     <label>Search <input id="q" type="search" placeholder="Protocol or slug" autocomplete="off"></label>
     <label>Category <select id="category"><option value="">All categories</option></select></label>
@@ -55,6 +40,21 @@
       <tbody id="rows"></tbody>
     </table>
     <p class="empty" id="empty" hidden>No protocols match these filters.</p>
+  </section>
+
+  <section class="panel evidence">
+    <div class="evidence-grid">
+      <div>
+        <h2>Evidence: what was tested, what survived</h2>
+        <div id="termtests"></div>
+        <p class="small" id="modelnotes"></p>
+      </div>
+      <div>
+        <h2>Board map: TVL vs implied value</h2>
+        <canvas id="scatter" width="640" height="360"></canvas>
+        <p class="small">Each dot is a ranked protocol, coloured by farm verdict. The size curve is sub-linear (slope &lt; 1), so mid-size TVL with high token odds outranks giants. Click a dot to open its detail.</p>
+      </div>
+    </div>
   </section>
 
   <footer class="note" id="footernote"></footer>
