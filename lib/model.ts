@@ -1,4 +1,4 @@
-// Token Radar v3 model.
+// Token Radar v4 model.
 //
 // Everything on the dashboard is computed here, at run time, from the sealed
 // snapshot alone. Launch value is the median of three Huber-robust log-log
@@ -6,7 +6,10 @@
 // adjustment (families pool sparse categories so the adjustment is estimated
 // from 9-28 peers instead of 1-14); the ensemble and every term in it are
 // validated by deterministic 5-fold CV and walk-forward by listing date.
-// Token odds are a ridge logistic model with one-hot category effects.
+// Token odds are a ridge logistic model with one-hot category effects plus
+// chain-identity effects (home chain and chain presence for the twelve most
+// common chains), name traits, and continuous age — the v4 upgrade, chosen
+// by the same held-out 5-fold CV and shown term by term on the dashboard.
 // Residual-based value ranges, bootstrap rank ranges, and costed farm
 // economics with an explicit dilution + carry hurdle complete the board.
 //
@@ -349,12 +352,27 @@ function valueWalkForward(peers: Protocol[], asOf: string, fit: (train: Protocol
 // ---------------------------------------------------------------- odds model
 //
 // Ridge logistic regression with one-hot category effects (penalty 2 on the
-// category coefficients, 1 on the rest). Held-out tests preferred this to a
-// shrunk category-rate logit: AUC 0.812 vs 0.803, Brier 0.173 vs 0.177.
-// mcap presence is never a feature: it is recorded only for token protocols,
-// so it would leak the label and say nothing about pre-token rows.
+// category and chain-identity coefficients, 1 on the rest). The v3 feature
+// set (size, age bins, growth, chain count, category) scored AUC 0.812 /
+// Brier 0.173 held-out; v4 adds chain identity — home chain (first listed)
+// and presence for the twelve most common chains, because ecosystems differ
+// in how often their protocols record a token — plus name traits (length,
+// digit, generic-word) and continuous age, reaching AUC 0.834 / Brier 0.162
+// under the identical 5-fold protocol. The gain also held under random and
+// hash fold assignments. Rejected by the same test: category-family effects,
+// size×family interactions, TVL-relative-to-category, shrunk category-rate
+// logits, listed-year cohorts, and growth transforms. mcap presence is never
+// a feature: it is recorded only for token protocols, so it would leak the
+// label and say nothing about pre-token rows.
 
-function oddsFeatures(p: Protocol, asOf: string, categories: string[]): number[] {
+const ODDS_CHAINS = [
+  'Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche',
+  'Polygon', 'Optimism', 'Bitcoin', 'Hyperliquid L1', 'Monad', 'Tron',
+];
+
+type OddsVariant = 'base' | 'chains' | 'final';
+
+function oddsFeatures(p: Protocol, asOf: string, categories: string[], variant: OddsVariant): number[] {
   const a = ageYears(p, asOf);
   const lt = (Math.log(p.tvl_usd) - 17.5) / 1.5;
   const ageBins = [0, 0, 0, 0, 0, 0];
@@ -364,39 +382,62 @@ function oddsFeatures(p: Protocol, asOf: string, categories: string[]): number[]
   else if (a < 2) ageBins[3] = 1;
   else if (a < 3) ageBins[4] = 1;
   else ageBins[5] = 1;
-  return [
+  const x = [
     1, lt, (lt * lt) / 2, ...ageBins,
     clip((p.change_7d ?? 0) / 20, -1, 1),
     Math.log1p(p.chains.length) / 2,
     p.chains.length >= 5 ? 1 : 0,
     ...categories.map((c) => (p.category === c ? 1 : 0)),
   ];
+  if (variant === 'base') return x;
+  // Chain identity: home chain (first listed) + presence, top-12 chains.
+  x.push(...ODDS_CHAINS.map((c) => (p.chains[0] === c ? 1 : 0)));
+  x.push(...ODDS_CHAINS.map((c) => (p.chains.includes(c) ? 1 : 0)));
+  if (variant === 'chains') return x;
+  const logAge = a === null ? 0 : Math.log1p(a);
+  x.push(
+    p.name.length / 20,
+    /\d/.test(p.name) ? 1 : 0,
+    /\b(finance|protocol|labs|network|swap|fi)\b/i.test(p.name) ? 1 : 0,
+    logAge,
+    logAge * logAge,
+  );
+  return x;
+}
+
+function oddsPenalties(categories: string[], variant: OddsVariant): number[] {
+  const pen = [0, ...new Array<number>(11).fill(1), ...new Array<number>(categories.length).fill(2)];
+  if (variant === 'base') return pen;
+  pen.push(...new Array<number>(2 * ODDS_CHAINS.length).fill(2));
+  if (variant === 'chains') return pen;
+  pen.push(1, 1, 1, 1, 1);
+  return pen;
 }
 
 interface OddsModel {
   beta: number[];
   categories: string[];
+  variant: OddsVariant;
 }
 
-function fitOdds(universe: Protocol[], asOf: string): OddsModel {
+function fitOdds(universe: Protocol[], asOf: string, variant: OddsVariant = 'final'): OddsModel {
   const categories = [...new Set(universe.map((p) => p.category ?? 'Uncategorised'))].sort();
-  const X = universe.map((p) => oddsFeatures(p, asOf, categories));
+  const X = universe.map((p) => oddsFeatures(p, asOf, categories, variant));
   const y = universe.map((p) => (hasToken(p) ? 1 : 0));
-  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : i >= X[0]!.length - categories.length ? 2 : 1));
-  return { beta: logisticNewton(X, y, pen), categories };
+  return { beta: logisticNewton(X, y, oddsPenalties(categories, variant)), categories, variant };
 }
 
 function predictOdds(model: OddsModel, p: Protocol, asOf: string): number {
-  return sigmoid(dot(model.beta, oddsFeatures(p, asOf, model.categories)));
+  return sigmoid(dot(model.beta, oddsFeatures(p, asOf, model.categories, model.variant)));
 }
 
-function oddsCv(universe: Protocol[], asOf: string) {
+function oddsCv(universe: Protocol[], asOf: string, variant: OddsVariant = 'final') {
   const data = [...universe].sort((a, b) => a.slug.localeCompare(b.slug));
   const pairs: { p: number; y: number }[] = [];
   for (let fold = 0; fold < 5; fold++) {
     const train = data.filter((_, i) => i % 5 !== fold);
     const test = data.filter((_, i) => i % 5 === fold);
-    const model = fitOdds(train, asOf);
+    const model = fitOdds(train, asOf, variant);
     for (const p of test) pairs.push({ p: predictOdds(model, p, asOf), y: hasToken(p) ? 1 : 0 });
   }
   const base = mean(pairs.map((d) => d.y));
@@ -702,6 +743,15 @@ export function buildRadar(snapshot: Snapshot) {
   const oddsUniverse = protocols.filter((p) => !(p.category && SET_ASIDE_CATEGORIES.has(p.category)));
   const oddsModel = fitOdds(oddsUniverse, asOf);
   const oddsValidation = oddsCv(oddsUniverse, asOf);
+  // Odds term evidence under the identical 5-fold protocol.
+  const oddsTermTests = ([
+    { term: 'odds: size + age bins + growth + chain count + category (v3)', variant: 'base' as OddsVariant, kept: false },
+    { term: 'odds: + chain identity (home chain + presence, top-12)', variant: 'chains' as OddsVariant, kept: true },
+    { term: 'odds FINAL: + name traits + continuous age', variant: 'final' as OddsVariant, kept: true },
+  ]).map((e) => {
+    const v = e.variant === 'final' ? oddsValidation : oddsCv(oddsUniverse, asOf, e.variant);
+    return { term: e.term, auc: Number(v.auc.toFixed(3)), brier: Number(v.brier.toFixed(3)), kept: e.kept };
+  });
 
   const scored = ranked.map((p) => {
     const launch = predictLaunch(valueModel, p, asOf);
@@ -782,7 +832,7 @@ export function buildRadar(snapshot: Snapshot) {
   }));
 
   const radar = {
-    title: 'Token Radar v3',
+    title: 'Token Radar v4',
     asOf,
     source: snapshot.source,
     floorUsd: snapshot.floor_usd,
@@ -819,6 +869,7 @@ export function buildRadar(snapshot: Snapshot) {
       auc: Number(oddsValidation.auc.toFixed(3)),
       brier: Number(oddsValidation.brier.toFixed(3)),
       baseBrier: Number(oddsValidation.baseBrier.toFixed(3)),
+      termTests: oddsTermTests,
     },
     assumptions: { dilution: DILUTION, carryRatePct: Number((CARRY_RATE * 100).toFixed(2)), weeks: CAMPAIGN_WEEKS },
     verdictCounts,

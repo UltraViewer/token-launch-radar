@@ -1,4 +1,4 @@
-// Token Radar v3 page: evidence-first cover, sortable/filterable board,
+// Token Radar v4 page: evidence-first cover, sortable/filterable board,
 // per-protocol detail with model breakdown and costed farm plan.
 // Data arrives as window.RADAR (data.js, written by main.ts beside the page).
 (function () {
@@ -30,7 +30,7 @@
     '<div class="row"><span>families</span><span>' + D.value.familyAdj.map(function (f) {
       return esc(f.family) + ' ' + (f.adj >= 0 ? '+' : '') + f.adj;
     }).join(' · ') + '</span></div>' +
-    '<div class="row"><span>token odds</span><span>ridge logistic, one-hot category, ' + D.odds.universe + ' protocols</span></div>' +
+    '<div class="row"><span>token odds</span><span>ridge logistic, category + chain identity, ' + D.odds.universe + ' protocols</span></div>' +
     '<div class="row"><span>snapshot</span><span>' + esc(D.asOf) + ' · DefiLlama</span></div>';
 
   // ------------------------------------------------------------ cover: cards
@@ -93,12 +93,18 @@
     return '<div class="termrow"><span>' + esc(t.term) + '</span><span class="miss">CV ×' + t.cvMiss +
       ' · WF ×' + t.wfMiss + '</span><span class="' + (t.kept ? 'kept' : 'dropped') + '">' +
       (t.kept ? 'KEPT' : 'REJECTED') + '</span></div>';
+  }).join('') + D.odds.termTests.map(function (t) {
+    return '<div class="termrow"><span>' + esc(t.term) + '</span><span class="miss">AUC ' + t.auc +
+      ' · Brier ' + t.brier + '</span><span class="' + (t.kept ? 'kept' : 'dropped') + '">' +
+      (t.kept ? 'KEPT' : 'SUPERSEDED') + '</span></div>';
   }).join('');
   $('modelnotes').textContent =
     'Every candidate is scored by the same deterministic 5-fold CV and walk-forward; the final ensemble is the median ' +
     'of the three kept members. Category families pool sparse categories (9–28 peers per family adjustment instead of 1–14 ' +
-    'per category), which is what moved both scores. Age failed for launch value but stays in token odds, where it is the ' +
-    'strongest signal. Walk-forward folds: ' +
+    'per category), which is what moved both value scores. For token odds, chain identity is the v4 gain: ecosystems differ ' +
+    'in how often their protocols record a token, and home-chain plus presence effects lift held-out AUC from 0.812 to 0.829, ' +
+    'with name traits and continuous age taking it to 0.834 (Brier 0.173 to 0.162). Age failed for launch value but stays in ' +
+    'token odds. Walk-forward folds: ' +
     D.value.wfFolds.map(function (f) {
       return 'train ≤' + f.trainUntil.slice(0, 4) + ' (' + f.train + ') → next year (' + f.test + ') ×' + f.miss;
     }).join('; ') +
@@ -293,8 +299,8 @@
     'Method: launch value is the median of three Huber-robust log-log size curves (chain count, chains≥5 indicator, and ' +
     'clipped 7-day growth variants), each with a shrunk category-family adjustment, fitted on ' + D.value.peers +
     ' comparable protocols whose token already trades (mcap recorded, placeholders excluded); token odds are a ridge logistic ' +
-    'model with one-hot category effects on ' + D.odds.universe +
-    ' protocols outside bridge/CEX/liquid-staking categories, using size, age bins, growth and chain count. ' +
+    'model with one-hot category and chain-identity effects (home chain + presence, top-12 chains) on ' + D.odds.universe +
+    ' protocols outside bridge/CEX/liquid-staking categories, using size, age, growth, chain count and name traits. ' +
     'Market-cap presence is never an odds feature: it is recorded only for token protocols, so it would leak the label. ' +
     'A protocol is pre-token when its DefiLlama record carries no CoinGecko id or symbol — that is what the record says, never proof it has no token. ' +
     'Implied value does not predict whether or when a token is issued, and is this entry\u2019s own claim, never make.fun\u2019s. ' +

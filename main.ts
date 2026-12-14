@@ -1,4 +1,4 @@
-// Token Radar v3 entry program (Node 22, standard library only).
+// Token Radar v4 entry program (Node 22, standard library only).
 //
 // Reads the sealed snapshot, fits the value ensemble + odds model in
 // lib/model.ts,
@@ -76,7 +76,7 @@ writeFileSync(
 );
 
 process.stdout.write(
-  `token-radar v3: ${radar.lanes.total} protocols = ${radar.lanes.ranked} ranked + ${radar.lanes.token} token + ${radar.lanes.setAside} set aside; ` +
+  `token-radar v4: ${radar.lanes.total} protocols = ${radar.lanes.ranked} ranked + ${radar.lanes.token} token + ${radar.lanes.setAside} set aside; ` +
     `watchlist ${radar.lanes.watchlistCovered}/${radar.lanes.watchlist}\n` +
     `value: ${radar.value.peers} peers, ensemble slope ${radar.value.slope}, CV miss x${radar.value.cvMiss} (baseline x${radar.value.cvBaselineMiss}), ` +
     `walk-forward x${radar.value.wfMiss} (baseline x${radar.value.wfBaselineMiss}, n=${radar.value.wfN})\n` +
